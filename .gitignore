@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+.venv/
+.python-version
+
+# In-place patch backups
+*.bak.*
+*.pre_v3*
+.promo_backups/
+
+# OS / editor noise
+.DS_Store
+._*
+*.swp
+*~
+.idea/
+.vscode/
+
+# Local-only artifacts
+*.tgz
+*.tar.gz
+nohup.out
+
+# Per-worker secrets — uncomment if you want to keep credentials out of git.
+# (Currently committed on purpose so a fresh clone can `docker compose up`
+#  and the worker just runs.)
+# config.local.json

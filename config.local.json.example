@@ -1,0 +1,5 @@
+{
+    "worker_id": 1,
+    "couchdb_url": "<url with username and password>",
+    "parser_timeout": 7200,
+}

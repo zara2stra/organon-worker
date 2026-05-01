@@ -1,0 +1,162 @@
+import time
+import dateutil.parser
+from tools import write_to_influx
+from datetime import date
+import traceback
+from parsers.parser import GlobalParser, GlobalParseFile
+
+class ParserTop(GlobalParser):
+    def __init__(self, job):
+        # Init the GlobalParser class using the above variables.
+        super().__init__(job)
+
+        # Execute the parser
+        self.execute(ParseFile)
+
+        # Complete the parser
+        self.finish()
+
+class ParseFile(GlobalParseFile):
+    def __init__(self, file_name, parser):
+        super().__init__(file_name, parser)
+
+    def run(self):
+        data = self.splitby('\n')
+        
+        # Parse through each line
+        line = 0
+        in_block = False
+        final_data = []
+        while line < len(data):
+            row = data[line]
+            
+            # Find header
+            if row.strip().startswith("top -"):
+                collection = {}
+
+                # Find time stamp:
+                collection['time'] = dateutil.parser.parse(row.split()[2])
+                # Collect load average
+                tmp = data[line].split(",")
+                collection['loadaverage'] = [float(tmp[-3].split()[-1]), float(tmp[-2]), float(tmp[-1])]
+
+                # Collect idle cpu
+                line = line + 2
+                tmp = data[line].split(",")
+                for i in tmp:
+                    if i.endswith('id'):
+                        collection['idle'] = float(i.split()[0])
+                    elif i.endswith('st'):
+                        collection['steal'] = float(i.split()[0])
+                    elif i.endswith("wa"):
+                        collection['wait'] = float(i.split()[0])
+
+                # Collect memory:
+                line = line + 1
+                tmp = data[line].split(",")
+                for i in tmp:
+                    if i.endswith('free'):
+                        collection['free'] = int(i.split()[0])
+                    elif i.endswith('used'):
+                        collection['used'] = int(i.split()[0])
+                    elif i.endswith("buff/cache"):
+                        collection['cache'] = int(i.split()[0])
+                
+                final_data.append(collection)
+                # Skip two lines:
+                line = line +2
+            
+            # Find process table
+            if row.strip().startswith("PID "):
+                columns = row.split()
+                in_block = True
+                processes = []
+                # Found a header, increase line by one to read next row.
+                line = line + 1 
+            elif row.strip() == "":
+                in_block = False
+                final_data[-1]['processes'] = processes
+                line = line + 1
+                continue
+                
+            row = row.split()
+            
+            # If the number of columns doesn't match the header, ignore it.
+            if not in_block or len(row) != len(columns):
+                line = line + 1
+                continue
+
+            # Find control threads
+            if row[-1].strip()[-9:-1] == "control_":
+                pid = {}
+                pid['thread'] = row[-1].strip()[-9:]
+                if "%CPU" in columns:
+                    pid['cpu'] = float(row[columns.index("%CPU")])
+                if "%MEM" in columns:
+                    pid['mem'] = float(row[columns.index("%MEM")])
+                processes.append(pid)
+
+            line = line + 1
+            
+        # File has been completely parsed, get the time offsets from the headers   
+        # Iterate over each item in final_data and get the offset from the one before.
+        # Apply this offset and create the JSON data
+        offset = False
+        for i in range(len(final_data) -2, -1, -1):
+            if not offset:
+                offset = final_data[i+1]['time'] - final_data[i]['time']
+            else: 
+                offset = offset + final_data[i+1]['time'] - final_data[i]['time']
+            
+            final_data[i]['corrected_time'] = dateutil.parser.parse(self.file_time) - offset
+
+        # The last entry is considered identical to the file time, this will introduce 1-2 seconds of incorrect offset at most.
+        final_data[-1]['corrected_time'] = self.file_time
+        
+        # Iterate again over all items to create the JSON dict:
+        final_json = []
+        for data in final_data:
+
+            # Create JSON for header section
+            final_json.append({
+                "measurement": "top_header",
+                "tags": {
+                    "file_type": "top.txt",
+                    "cluster": self.job.cluster_uuid,
+                    "job": self.job.id,
+                    "cvm": self.cvm_ip
+                },
+                "time": data['corrected_time'],
+                "fields": {
+                    "load_average_1": data['loadaverage'][0],
+                    "load_average_5": data['loadaverage'][1],
+                    "load_average_15": data['loadaverage'][2],
+                    "idle": data['idle'],
+                    "wait": data['wait'],
+                    "steal": data['steal'],
+                    "free": data['free'],
+                    "used": data['used'],
+                    "cache": data['cache']
+                }
+            })
+
+            # Create measurements for each control thread section
+            for process in data['processes']:
+                final_json.append({
+                    "measurement": "top_process",
+                    "tags": {
+                        "file_type": "top.txt",
+                        "process": process['thread'],
+                        "cluster": self.job.cluster_uuid,
+                        "job": self.job.id,
+                        "cvm": self.cvm_ip
+                    },
+                    "time": data['corrected_time'],
+                    "fields": {}
+                })
+
+                for key, value in process.items():
+                    final_json[-1]['fields'][key] = value
+
+        write_to_influx(final_json, self.job, "cvm")
+        self.finish()

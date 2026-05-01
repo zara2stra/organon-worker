@@ -1,0 +1,6 @@
+{
+    "worker_id": 4,
+    "couchdb_root_cert": false,
+    "couchdb_url": "https://organon:uB83zTiLcSGf4J@organon-front-01.emea.nutanix.com:6984/organon/",
+    "influxdb_root_cert": false
+}

@@ -1,0 +1,19 @@
+version: '3'
+services:
+  worker:
+    build: .
+    restart: always
+    dns:
+      - 10.66.40.5
+    volumes:
+      - .:/opt/organon-backend
+      - ./config.local.json:/config.local.json
+      - /mnt/datastore1:/mnt/datastore1
+  
+  nginx:
+    image: nginx
+    restart: always
+    ports:
+      - 8080:80
+    volumes:
+      - /mnt/datastore1:/usr/share/nginx/html

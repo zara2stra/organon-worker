@@ -1,0 +1,146 @@
+from bs4 import BeautifulSoup
+from fastnumbers import fast_float
+from tools import write_to_influx
+from parsers.parser import GlobalParser, GlobalParseFile
+import logging
+
+class Parser2009VdiskStats(GlobalParser):
+    def __init__(self, job):
+        super().__init__(job)
+
+        # Execute the parser
+        self.execute(ParseFile)
+
+        # Complete the parser
+        self.finish()
+
+class ParseFile(GlobalParseFile):
+    def __init__(self, file_name, parser):
+        super().__init__(file_name, parser)
+
+    def run(self):
+        raw_data = self.splitby('<h2>')
+
+        data = []
+        ignored_vdisks = []
+        for section in raw_data:
+            # Only parse the data if the section starts with vDisk AND is not skipped because it's empty.
+            if section.startswith('<h2>VDisk') and any(_ in section for _ in self.conf.get('sections')):
+                vdisk_id = section.split('\n')[0].split(' ')[1]
+                if vdisk_id in self.job.vdisk_ids.keys():
+                    vdisk = self.job.vdisk_ids[vdisk_id]
+                else:
+                    # if the vdisk ID is not in the vdisk_ids dictionary, we can safely ignore it.
+                    continue
+
+                item = ' '.join(section.split('\n')[0].removesuffix('</h2>').split(' ')[2:])
+            else:
+                # If we're not in a vdisk section, we should skip
+                continue
+
+            # Parse the section
+            tmp = self.table_parser('<h2>'+section)
+
+            # Check if any vdisks are not having any I/O and ignore that vdisk for the remainder of the file.
+            if 'Ops and Randomness' in section and vdisk_id not in ignored_vdisks and tmp['IOPS (IO/s)']['Total'] == 0:
+                ignored_vdisks.append(vdisk_id)
+                continue
+
+            # Otherwise, append the section to the data list
+            data.append(self.create_json(vdisk, vdisk_id, item, self.file_time, self.cvm_ip, tmp))
+
+        # Write data to influx and compete
+        write_to_influx(data, data, "2009-vdisk-stats")
+        self.finish()
+
+    def create_json (self, vdisk, vdisk_id, section, time, cvm_ip, data):
+            json_dict = {
+                "measurement": section,
+                "tags": {
+                    "vdisk": vdisk,
+                    "vdisk_id": vdisk_id,
+                    "file_type": "2009-vdisk-stats",
+                    "cluster": self.job.cluster_uuid,
+                    "job": self.job.id,
+                    "cvm": cvm_ip
+                },
+                "time": time,
+                "fields": {}
+            }
+
+            try:
+                # Check if we can match a VM:
+                if hasattr(self.job, 'vm_disks') and vdisk.split(" ")[0] in self.job.vm_disks.keys():
+                    json_dict['tags']['vm'] = self.job.vm_disks[vdisk.split(" ")[0]]
+            except Exception as e:
+                logging.error(f"Failed to split vdisk name for VM: {vdisk} {vdisk_id} ({self.file_name}) {e}")
+                
+            # Check if we can match a VG and add it's attributed:
+            try:
+                if hasattr(self.job, 'vg_disks') and vdisk.split()[1].strip("()") in self.job.vg_disks.keys():
+                    json_dict['tags'] = {**json_dict['tags'], **self.job.vg_disks[vdisk.split()[1].strip("()")]}
+            except Exception as e:
+                logging.error(f"Failed to split vdisk name for VG: {vdisk} {vdisk_id} ({self.file_name}) {e}")
+
+            try:
+                if hasattr(self.job, 'iscsi_disks') and self.job.iscsi_disks.get(vdisk.split()[0]):
+                    counter = 0
+                    json_dict['tags']["initiator"] = ""
+                    # Add each IQN seperately to a tag and add all of them to initiator tag.
+                    for iqn in self.job.iscsi_disks[vdisk.split()[0]]:
+                        json_dict['tags'][f"initiator_{counter}"] = f"(IQN) {iqn}"
+                        json_dict['tags']["initiator"] = json_dict['tags']["initiator"] + f"(IQN) {iqn}" + ", "
+                        counter = counter + 1
+            except Exception as e:
+                logging.error(f"Failed to split vdisk name for IQN: {vdisk} {vdisk_id} ({self.file_name}) {e}")
+
+            for row in data.keys():
+                for col in data[row].keys():
+                    if data[row][col]:
+                        json_dict["fields"][f'{row}_{col}'] = data[row][col]
+                    else:
+                        json_dict["fields"][f'{row}_{col}'] = 0.0
+            return json_dict
+
+    def table_parser(self, soup):
+        soup = BeautifulSoup(soup, features="lxml")
+        data = []
+        table = soup.find('table')
+
+        rows = table.find_all('tr')
+        for row in rows:
+            cols = row.find_all(['td', 'th'])
+            data.append([_.text.strip() for _ in cols])
+
+        final_dict = {}
+        for row in range(1, len(data)):
+            tmp_dict = {}
+            for col in range(1, len(data[0])):
+                row_title, column_title, column_value = self.special_modifier(data[row][0], data[0][col], data[row][col])
+                tmp_dict[column_title] = column_value
+
+            final_dict[row_title] = tmp_dict
+
+        return final_dict
+
+    def special_modifier(self, row_title, column_title, column_value):
+        # Check for any known issues with values:
+        if column_value == 'inf%':
+            column_value = '100%'
+
+        # Convert all values to floats if possible:
+        if column_value:
+            column_value = fast_float((column_value.strip('%')))
+
+        # Fix isues with specific row items
+        if row_title == 'IOPS (kIO/s)':
+            row_title = 'IOPS (IO/s)'
+            column_value = column_value * 10
+        elif '(B/s)' in row_title:
+            row_title.replace('(B/s)', 'kB/s')
+            column_value = column_value * 1024
+        elif '(mB/s)' in row_title:
+            row_title.replace('(mB/s)', 'kB/s')
+            column_value = column_value / 1024
+
+        return row_title, column_title, column_value

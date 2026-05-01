@@ -1,0 +1,155 @@
+# This module is a hack around the failing 2009 parser changes!
+
+from bs4 import BeautifulSoup
+from fastnumbers import fast_float
+from tools import write_to_influx
+from parsers.parser import GlobalParser, GlobalParseFile
+
+
+class Parser2009ExtentStore(GlobalParser):
+    def __init__(self, job):
+        # Init the GlobalParser class using the above variables.
+        super().__init__(job)
+    
+        # Create lists
+        self.nfs_slave_containers = []
+        self.extent_store = []
+
+        self.execute(ParseFile, callback=self.callback)
+
+        # Dump all data in once to influx and complete the parser
+        self.write_data()
+        self.finish()
+
+    def callback(self, data):
+        self.nfs_slave_containers = self.nfs_slave_containers + data["nfs_slave_containers"]
+        self.extent_store = self.extent_store + data["extent_store"]
+
+    def write_data(self):
+        # Run through the Extent Store data:
+        tmp_list = []
+        for disk in self.extent_store:
+            # Get disk ID and remove entry from the data
+            disk_id = disk.pop("Disk Id")
+            time = disk.pop('time')
+            cvm_ip = disk.pop('cvm_ip')
+            # Create tmp_list entry:
+            tmp_list.append({
+                "measurement": "extent_store",
+                "tags": {
+                    "disk_id": disk_id,
+                    "file_type": "2009_extent_store_hack",
+                    "cluster": self.job.cluster_uuid,
+                    "job": self.job.id,
+                    "cvm": cvm_ip
+                },
+                "time": time,
+                "fields": disk
+            })
+
+        # Run through the nfs_slave_containers data:
+        for container in self.nfs_slave_containers:
+            # Get container ID and remove entry from the data
+            container_id = container.pop("Container")
+            time = container.pop('time')
+            cvm_ip = container.pop('cvm_ip')
+            # Create tmp_list entry:
+            tmp_list.append({
+                "measurement": "nfs_slave_containers",
+                "tags": {
+                    "container": container_id,
+                    "file_type": "2009_extent_store_hack",
+                    "cluster": self.job.cluster_uuid,
+                    "job": self.job.id,
+                    "cvm": cvm_ip
+                },
+                "time": time,
+                "fields": container
+            })
+            
+        write_to_influx(tmp_list, self.job, "2009")
+
+        
+class ParseFile(GlobalParseFile):
+    def __init__(self, file_name, parser):
+        super().__init__(file_name, parser)
+
+    def run(self):
+        data = self.splitby('<table')
+
+        for counter in range(len(data)):
+            # This should be changed by filtering out &nbsp;, because it causes a huge headache!
+            if 'size="+2">NFS' in data[counter]:
+                data_nfs_slave_containers = self.table_parser_double_head(data[counter+2], self.file_time, self.cvm_ip)
+            if 'size="+2">Extent' in data[counter]:
+                extent_store = self.table_parser_double_head(data[counter+1], self.file_time, self.cvm_ip)       
+
+        self.finish()
+
+        return {"time": self.file_time,
+                "cvm_ip": self.cvm_ip,
+                "nfs_slave_containers": data_nfs_slave_containers,
+                "extent_store": extent_store
+                }
+        
+
+
+    def table_parser_double_head(self, html, file_time, cvm_ip):
+        soup = BeautifulSoup(html, features="lxml")
+        columns = []
+
+        table = soup.find('table')
+        rows = table.find_all('tr')
+
+        first_row = rows[0].find_all('th')
+        second_row = rows[1].find_all('th')
+
+        col_counter = 0
+        for counter in range(len(first_row)):
+            if "colspan" in first_row[counter].attrs:
+                span = int(first_row[counter].attrs["colspan"])
+            else:
+                span = 1
+                
+            if "rowspan" in first_row[counter].attrs:
+                rowspan = int(first_row[counter].attrs["rowspan"])
+            else:
+                rowspan = 1
+                
+            # Add a blank entry to second_row to account for any rowspan
+            if rowspan == 2:
+                second_row = second_row[:col_counter] + [""] + second_row[col_counter:]
+
+            for i in range(span):
+                if not isinstance(second_row[col_counter], str) and second_row[col_counter].text:
+                    columns.append(first_row[counter].text + " - " + second_row[col_counter].text)
+                else:
+                    columns.append(first_row[counter].text)
+                col_counter = col_counter + 1
+
+        final_dict = []
+        for row in rows[2:]:
+            cols = row.find_all('td')
+            if len(cols) == col_counter:
+                tmp_dict = {}
+                for i in range(col_counter):
+                    # Check if any columns contain multiple values:
+                    tmp = cols[i].text.split("/")
+                    if i == 0:
+                        tmp_dict[columns[i]] = cols[i].text
+                    elif len(tmp) > 1 and tmp[0].isnumeric():
+                        for x in range(len(tmp)):
+                            title = f"{columns[i]}_value_{x}"
+                            value = fast_float(tmp[x].strip("%"))
+                            tmp_dict[title] = value
+                    
+                    # If not, add them normally
+                    else:
+                        tmp_dict[columns[i]] = fast_float(cols[i].text.strip("%"))
+                
+                    # Add Time and CVM IP
+                    tmp_dict['time'] = file_time
+                    tmp_dict['cvm_ip'] = cvm_ip
+                final_dict.append(tmp_dict)
+
+        return final_dict

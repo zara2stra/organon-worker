@@ -135,6 +135,16 @@ def _to_line_protocol(point):
     ts = point.get("time")
     if isinstance(ts, int):
         line += f" {ts}"
+    elif isinstance(ts, _dt.datetime):
+        # Naive datetimes (e.g. from dateutil.parser.parse on path-derived
+        # timestamps that are already UTC) are interpreted as UTC, matching
+        # the behaviour of the str/_parse_iso_timestamp_ns branch below and
+        # the legacy v1 client. Without this, the timestamp would be dropped
+        # silently and InfluxDB 3 would stamp the row with now(), placing
+        # data outside the bundle's series window.
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=_dt.timezone.utc)
+        line += f" {int(ts.timestamp() * 1_000_000_000)}"
     elif isinstance(ts, str) and ts:
         ns = _parse_iso_timestamp_ns(ts)
         if ns is not None:

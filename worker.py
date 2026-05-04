@@ -210,12 +210,25 @@ class Job:
         return False
 
     def timerange(self, paths):
-        paths.sort()
+        # `paths` may be a list of on-disk file paths (str) when the worker
+        # extracted a fresh tarball, or a list of object metadata dicts when
+        # we re-run from S3 (each dict has a "file_time" field already).
+        # Plain `paths.sort()` blew up on the dict case because dicts are
+        # unorderable; extract the timestamp prefix from either form.
+        def _ts(p):
+            if isinstance(p, dict):
+                return p.get("file_time", "")
+            return p.split("_")[0].split("/")[-1]
 
-        first = paths[0].split("_")[0].split("/")[-1] + "Z"
+        stamps = sorted(s for s in (_ts(p) for p in paths) if s)
+        if not stamps:
+            logging.error("timerange: no parseable timestamps in %s paths", len(paths))
+            return
+
+        first = stamps[0] + "Z"
         start_time = (calendar.timegm(date_parser.parse(first).timetuple()) + 1) * 1000
 
-        last = paths[-1].split("_")[0].split("/")[-1] + "Z"
+        last = stamps[-1] + "Z"
         end_time = (calendar.timegm(date_parser.parse(last).timetuple()) + 1) * 1000
 
         logging.info(f"identified time range: {start_time} - {end_time}")
